@@ -32,9 +32,8 @@ public class FIoStoreTocResource
     public readonly FIoStoreEncryptionIV[] EncryptionIVs;
     public readonly FIoStoreEncryptionIV[] TocSectionsIVs;
 
-    private bool bDecryptedSections = false;
-    private readonly byte[] _encryptedChunkIds;
-    //private readonly byte[] _encryptedToolingSections;
+    private byte[]? _encryptedChunkIds;
+    private byte[]? _encryptedChunkMetas;
 
     public byte[]? GetDirectoryIndexBuffer()
     {
@@ -60,7 +59,7 @@ public class FIoStoreTocResource
     {
         _tocAr = Ar;
         var streamBuffer = new byte[Ar.Length];
-        Ar.Read(streamBuffer, 0, streamBuffer.Length);
+        Ar.ReadExactly(streamBuffer, 0, streamBuffer.Length);
 
         if (Ar.Game is GAME_TheFinals or GAME_TheFinalsTencent or GAME_ArcRaiders)
         {
@@ -208,12 +207,10 @@ public class FIoStoreTocResource
             if (readOptions.HasFlag(EIoStoreTocReadOptions.ReadDirectoryIndex))
             {
                 DirectoryIndexBufferOffset = archive.Position;
+                DirectoryIndexBufferSize = Header.DirectoryIndexSize;
             }
-            else
-            {
+            if (readOptions.HasFlag(EIoStoreTocReadOptions.ReadTocMeta))
                 archive.Position += Header.DirectoryIndexSize;
-            }
-
         }
 
         // Meta
@@ -221,8 +218,14 @@ public class FIoStoreTocResource
         {
             // Ideally we would read EncryptedToolingSections here but fuck that shit (I'll add it later)
 
-            var replacedIoChunkHashWithIoHash = Header.Version >= EIoStoreTocVersion.ReplaceIoChunkHashWithIoHash;
             ChunkMetas = new FIoStoreTocEntryMeta[Header.TocEntryCount];
+            if (bEncryptedTocSections)
+            {
+                _encryptedChunkMetas = archive.ReadArray<byte>(checked((int) Header.ChunkMetaDataSize));
+                return;
+            }
+
+            var replacedIoChunkHashWithIoHash = Header.Version >= EIoStoreTocVersion.ReplaceIoChunkHashWithIoHash;
             for (int i = 0; i < Header.TocEntryCount; i++)
             {
                 ChunkMetas[i] = new FIoStoreTocEntryMeta(archive, replacedIoChunkHashWithIoHash);
@@ -241,27 +244,21 @@ public class FIoStoreTocResource
 
     public void DecryptSections(FAesKey? key)
     {
-        if (bDecryptedSections || !Header.HasEncryptedTocSections())
-            return;
-
+        if (_encryptedChunkIds == null) return;
         if (key == null)
             throw new InvalidAesKeyException("Missing key for encrypted TOC sections");
 
-        var tocSectionIVCount = Header.GetTocSectionIVCount();
-        if (TocSectionsIVs.Length != tocSectionIVCount)
-            throw new ParserException("TocSectionsIVs.Length != tocSectionIVCount");
-
-        // We only process encrypted chunk ids for now
-        if (_encryptedChunkIds.Length == 0)
-            return;
-
-        if (tocSectionIVCount > 0) _encryptedChunkIds.CryptCtrInPlace(key, TocSectionsIVs[FIoStoreTocHeader.RuntimeBlockIVIdx].Bytes);
-        else _encryptedChunkIds.DecryptInPlace(key);
-
-        using var archive = new FByteArchive("Decrypted chunkIds", _encryptedChunkIds);
-        ChunkIds = archive.ReadArray<FIoChunkId>((int) Header.TocEntryCount);
-        
-        bDecryptedSections = true;
+        _encryptedChunkIds.AsSpan().CryptCtrInPlace(key, TocSectionsIVs[FIoStoreTocHeader.RuntimeBlockIVIdx].Bytes);
+        using var ids = new FByteArchive("Chunk IDs", _encryptedChunkIds);
+        ChunkIds = ids.ReadArray<FIoChunkId>((int) Header.TocEntryCount);
+        _encryptedChunkIds = null;
+        if (_encryptedChunkMetas != null)
+        {
+            _encryptedChunkMetas.AsSpan().CryptCtrInPlace(key, TocSectionsIVs[FIoStoreTocHeader.ToolingBlockIVIdx].Bytes);
+            using var metadata = new FByteArchive("Chunk metadata", _encryptedChunkMetas);
+            metadata.ReadArray(ChunkMetas!, () => new FIoStoreTocEntryMeta(metadata, true));
+            _encryptedChunkMetas = null;
+        }
     }
 }
 
